@@ -99,7 +99,8 @@ out:
 int main(void)
 {
     if (check_image(xz_image, sizeof(xz_image)) != 0 ||
-        check_image(lzo_image, sizeof(lzo_image)) != 0)
+        check_image(lzo_image, sizeof(lzo_image)) != 0 ||
+        check_image(xz_options_image, sizeof(xz_options_image)) != 0)
         return 1;
     puts("PASS: SquashFS loop reads XZ and LZO data, metadata, links, xattrs, and fragments");
     return 0;

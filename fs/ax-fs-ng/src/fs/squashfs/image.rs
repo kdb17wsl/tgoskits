@@ -8,6 +8,8 @@ use crate::{file::FileBackend, os::sync::Mutex};
 
 const CORRUPT: VfsError = VfsError::FilesystemCorrupted;
 const META_SIZE: usize = 8192;
+const COMPRESSOR_OPTIONS: u16 = 1 << 10;
+const MAX_XZ_DICTIONARY_SIZE: usize = 8 * 1024 * 1024;
 const NO_FRAGMENT: u32 = u32::MAX;
 const UNCOMPRESSED_BLOCK: u32 = 1 << 24;
 
@@ -41,7 +43,7 @@ struct XattrTable {
 enum Compression {
     Zlib,
     Lzo,
-    Xz,
+    Xz { dictionary_size: usize },
 }
 
 #[derive(Clone)]
@@ -123,7 +125,9 @@ impl Image {
         let compression = match le16(&sb, 20) {
             1 => Compression::Zlib,
             3 => Compression::Lzo,
-            4 => Compression::Xz,
+            4 => Compression::Xz {
+                dictionary_size: (le32(&sb, 12) as usize).max(META_SIZE),
+            },
             _ => return Err(VfsError::OperationNotSupported),
         };
         let block_size = le32(&sb, 12);
@@ -167,6 +171,37 @@ impl Image {
             metadata_cache: Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
             data_cache: Mutex::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
         };
+        if le16(&sb, 24) & COMPRESSOR_OPTIONS != 0
+            && let Compression::Xz { .. } = image.compression
+        {
+            // Compressor options are stored in a metadata block immediately
+            // after the superblock. The XZ dictionary is independent of the
+            // data block's maximum decompressed length.
+            let mut header = [0; 2];
+            image.read_exact(sb.len() as u64, &mut header)?;
+            let encoded = le16(&header, 0);
+            if encoded & 0x8000 == 0 {
+                return Err(VfsError::OperationNotSupported);
+            }
+            let size = encoded & 0x7fff;
+            if size < 8 || add(sb.len() as u64 + 2, u64::from(size))? > inode_table {
+                return Err(CORRUPT);
+            }
+            let mut options = [0; 8];
+            image.read_exact(sb.len() as u64 + 2, &mut options)?;
+            let dictionary_size = le32(&options, 0) as usize;
+            if dictionary_size < 4096
+                || !(dictionary_size.is_power_of_two()
+                    || (dictionary_size.is_multiple_of(3)
+                        && (dictionary_size / 3).is_power_of_two()))
+            {
+                return Err(CORRUPT);
+            }
+            if dictionary_size > MAX_XZ_DICTIONARY_SIZE {
+                return Err(VfsError::OperationNotSupported);
+            }
+            image.compression = Compression::Xz { dictionary_size };
+        }
         if xattr_table != u64::MAX {
             let mut header = [0; 16];
             image.read_exact(xattr_table, &mut header)?;
@@ -218,14 +253,9 @@ impl Image {
                 output.truncate(len);
                 output
             }
-            Compression::Xz => {
-                // Metadata expands to 8 KiB regardless of the image's data
-                // block size. Linux uses the larger size for the default XZ
-                // dictionary, while the output limit is specific to this block.
-                let mut decoder = xz4rust::XzDecoder::in_heap_with_alloc_dict_size(
-                    4096,
-                    (self.block_size as usize).max(META_SIZE),
-                );
+            Compression::Xz { dictionary_size } => {
+                let mut decoder =
+                    xz4rust::XzDecoder::in_heap_with_alloc_dict_size(4096, dictionary_size);
                 let mut out = vec![0; max + 1];
                 let mut consumed = 0;
                 let mut produced = 0;
